@@ -28,40 +28,36 @@ with zipfile.ZipFile(tmp) as z:
   os.replace(stage,dest)
 Path(tmp).unlink();result=True""")
  finally:c.close()
- ticket_update(e,dict(status='result_received',run_id=e['run'],execution=report['execution'],report=e['path'].rsplit('/',1)[0]+'/evidence/report.json'))
+ ticket_update(e,dict(status='result_received',run_id=e['run'],run_attempt=report['run_attempt'],execution=report['execution'],report=e['path'].rsplit('/',1)[0]+'/evidence/report.json'))
+TERMINAL = {'published', 'superseded', 'needs_attention', 'awaiting_retest', 'awaiting_evidence'}
+
+
 def backfill(e):
- c=NativeClient(ALIAS)
- try:
-  s=SourceShell(c,'python3 -B')
-  pre='e='+repr(e)+'\nj=Path(e["path"]).parent/("gpu-pr-backfill-"+str(e["run"]))\n'
-  existing=remote(s,pre+"""j.mkdir(exist_ok=True)
-result=(j/'status').read_text() if (j/'status').exists() else ('active' if (j/'pid').exists() and Path('/proc/'+(j/'pid').read_text()).exists() else None)""")
-  if existing=='needs_attention':
-   existing=remote(s,pre+'''import time
-failure=j/'status'
-logs=list(j.glob('failed-attempt-*.txt'))
-if len(logs)<2 and time.time()-failure.stat().st_mtime>=900*(1+len(logs)):
- timestamp=str(time.time_ns())
- failure.rename(j/('failed-attempt-'+timestamp+'.txt'))
- if (j/'error').exists():(j/'error').rename(j/('error-'+timestamp+'.txt'))
- result=None
-else:result='needs_attention' if len(logs)>=2 else 'active'
-''')
-  if existing:return existing
-  s.upload(str(e['path'].rsplit('/',1)[0]+'/gpu-pr-backfill-'+str(e['run'])+'/worker.py'),(w/'backfill.py').read_bytes())
-  return remote(s,pre+"""import fcntl
-with (j/'launch.lock').open('a') as f:
- fcntl.flock(f,fcntl.LOCK_EX)
- if not (j/'pid').exists() or not Path('/proc/'+(j/'pid').read_text()).exists():
-  (j/'request.json').write_text(json.dumps(e))
-  with (j/'launcher').open('a') as log:
-   p=subprocess.Popen(['python3','-B',str(j/'worker.py')],cwd=j,stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
-  (j/'pid').write_text(str(p.pid))
-result='active'""")
- finally:c.close()
+    source = (w / 'backfill.py').read_bytes()
+    worker_name = 'worker-' + hashlib.sha256(source).hexdigest() + '.py'
+    client = NativeClient(ALIAS)
+    try:
+        shell = SourceShell(client, 'python3 -B')
+        setup = ('e=' + repr(e) + '\n' +
+                 'base=Path(e["path"]).parent\n' +
+                 'j=base/("gpu-pr-backfill-"+str(e["run"]))\n' +
+                 'j.mkdir(exist_ok=True)\nworker=j/' + repr(worker_name) + '\n')
+        stage = remote(shell, setup + "result=None if worker.exists() else tempfile.NamedTemporaryFile(dir=j,delete=False).name")
+        if stage:
+            shell.upload(stage, source)
+            remote(shell, setup + 'import hashlib\np=Path(' + repr(stage) + ')\n' +
+                   'assert hashlib.sha256(p.read_bytes()).hexdigest()==' + repr(hashlib.sha256(source).hexdigest()) +
+                   '\nos.replace(p,worker);result=True')
+        return remote(shell, setup + 'import runpy\nresult=runpy.run_path(str(worker))["launch"](worker,e,r)')
+    finally:
+        client.close()
+
+
 def process(e,statefile):
  state=read(statefile)
- if state.get('phase') in ('published','superseded','needs_attention'):return
+ if state.get('phase') in TERMINAL:return
+ if e['status']=='result_received' and not e.get('run'):
+  raise ValueError('Received ticket is missing its original run ID')
  if not e.get('run'):
   submitted=submit(e);e['run']=submitted['run_id'];e['runner_head']=submitted['head_sha']
   ticket_update(e,dict(status='running',run_id=e['run'],head_sha=e['runner_head']))
@@ -69,7 +65,7 @@ def process(e,statefile):
  if state.get('phase')=='new' and e.get('run'):
   state.update(job=e,phase='running');save(statefile,state)
  out=w/'runs'/e['name']
- if state.get('phase') not in ('returned','publishing'):
+ if e['status'] != 'result_received' and state.get('phase') not in ('returned','publishing','queued'):
   if not (out/'submission.json').exists():submit(e)
   report=gpu.fetch(out,0)
   if report is None:return
@@ -77,10 +73,10 @@ def process(e,statefile):
   if not artifact.exists() and (out/'evidence/download-error.log').exists():
    attempts=state.get('download_attempts',0)+1;state['download_attempts']=attempts;save(statefile,state)
    if attempts<4:raise RuntimeError('GPU artifact download pending retry')
-  archive(e,out,report);state.update(phase='returned',execution=report['execution']);save(statefile,state)
+  archive(e,out,report);e['run_attempt']=report['run_attempt'];state.update(phase='returned',execution=report['execution']);save(statefile,state)
   logging.info('PR %s returned run %s %s',e['pr'],e['run'],report['execution'])
  result=backfill(e)
- state.update(phase='publishing' if result=='active' else result);save(statefile,state)
+ state.update(job=e,phase='publishing' if result=='active' else result);save(statefile,state)
  if result!='active':logging.info('PR %s run %s %s',e['pr'],e['run'],result)
 def cycle():
  queue=w/'queue';queue.mkdir(exist_ok=True)
@@ -96,12 +92,16 @@ def cycle():
    if 'rejected' in item:logging.warning('Skipped %s: %s',item['rejected'],item['reason'])
   for e in all_jobs:
    f=queue/(e['name']+'-'+e['digest'][:12]+'.json')
-   if not f.exists() and e['status']!='result_received':
+   if not f.exists():
     save(f,dict(job=e,phase='new'));logging.info('PR %s accepted %s',e['pr'],e['head'])
   current={v['path']:v for v in all_jobs}
   for f in sorted(queue.glob('*.json')):
    st=read(f);e=st['job']
-   if st['phase'] in ('published','superseded','needs_attention'):continue
+   fresh=current.get(e['path'])
+   if st['phase'] in TERMINAL:
+    if not fresh or fresh['status']!='result_received' or not fresh.get('run_attempt'):continue
+    if (str(fresh['run']),fresh['run_attempt']) == (str(e.get('run')),e.get('run_attempt') or 1):continue
+    st.update(job=fresh,phase='returned');save(f,st);e=fresh
    try:
     if e['pr'] in unavailable:continue
     if not e.get('run') and e['path'] not in current:

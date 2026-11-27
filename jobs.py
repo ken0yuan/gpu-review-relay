@@ -45,12 +45,15 @@ for row in json.loads((r/'data/pr-tracking.json').read_bytes()):
    source_commit=m.get('source_commit','');head=pr['head']['sha']
    if not re.fullmatch('[0-9a-f]{40}',source_commit):continue
    if source_commit!=head:
-    trees=subprocess.check_output(['git','-C',str(repo),'rev-parse',source_commit+'^{tree}',head+'^{tree}'],text=True).splitlines()
-    if len(trees)!=2 or trees[0]!=trees[1]:continue
+    trees=subprocess.run(['git','-C',str(repo),'rev-parse',source_commit+'^{tree}',head+'^{tree}'],capture_output=True,text=True)
+    revisions=trees.stdout.splitlines()
+    if trees.returncode or len(revisions)!=2 or revisions[0]!=revisions[1]:
+     if not t.get('run_id'):continue
+     head=source_commit  # Returned evidence still belongs to the original source.
    for f,sha in m['files'].items():
     assert not Path(f).is_absolute() and '..' not in Path(f).parts
-    assert hashlib.sha256(subprocess.check_output(['git','-C',str(repo),'show',pr['head']['sha']+':'+f])).hexdigest()==sha
-   out.append(dict(pr=n,head=head,source_commit=source_commit,path=str(p),name=p.parent.name,digest=t['manifest_sha256'],status=t['status'],run=t.get('run_id'),runner_head=t.get('head_sha'),config=t['source']['config']))
+    assert hashlib.sha256(subprocess.check_output(['git','-C',str(repo),'show',head+':'+f])).hexdigest()==sha
+   out.append(dict(pr=n,head=head,source_commit=source_commit,path=str(p),name=p.parent.name,digest=t['manifest_sha256'],status=t['status'],run=t.get('run_id'),run_attempt=t.get('run_attempt'),runner_head=t.get('head_sha'),config=t['source']['config']))
   except (OSError,ValueError,KeyError,AssertionError,subprocess.CalledProcessError) as err:
    out.append(dict(rejected=str(p),reason=type(err).__name__+" "+str(err)[:200]))
 result=out""")

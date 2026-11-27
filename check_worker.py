@@ -1,8 +1,17 @@
-from connection import w,call,json
-for p in (w/'queue').glob('*.json'):
- e=json.loads(p.read_bytes())['job']
- print(call('e='+repr(e)+'\n'+"""j=Path(e['path']).parent/('gpu-pr-backfill-'+str(e['run']))
-pid=(j/'pid').read_text()
-proc=Path('/proc')/pid
-kids=(proc/'task'/pid/'children').read_text().split() if proc.is_dir() else []
-result=[e['pr'],pid,[(k,(Path('/proc')/k/'comm').read_text().strip()) for k in kids if (Path('/proc')/k/'comm').exists()],(j/'status').read_text() if (j/'status').exists() else None]"""))
+"""Read return status, including jobs queued before a worker has a PID."""
+import json
+from pathlib import PurePosixPath
+
+from connection import call, w
+
+
+for statefile in sorted((w / 'queue').glob('*.json')):
+    job = json.loads(statefile.read_bytes())['job']
+    if not job.get('run'):
+        continue
+    name = 'gpu-pr-backfill-' + str(job['run'])
+    if (job.get('run_attempt') or 1) > 1:
+        name += '-attempt-' + str(job['run_attempt'])
+    folder = PurePosixPath(job['path']).parent / name
+    print(job['pr'], call('j=Path(' + repr(str(folder)) + ')\n' +
+                          "result={k:(j/k).read_text() if (j/k).exists() else None for k in ('status','pid')}"))
