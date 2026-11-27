@@ -95,6 +95,47 @@ def review_decision(review, apis):
     return 'needs_evidence' if 'insufficient' in verdicts else 'match'
 
 
+def route_testcase_repair(batch, folder, review):
+    """Update the original batch, using the same results lock as api-adaptation."""
+    problems = {}
+    for case in review['cases']:
+        if 'mismatch' in (case['functionality'], case['execution_logic']):
+            problems.setdefault(case['api'], []).append(f"{case['case']}: {case['reason']}")
+    affected = set(problems)
+    results_path = batch / 'api-loop/result.json'
+    adapt_path = batch / 'adapt-information.json'
+    with results_path.with_suffix('.npu.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        receipt = folder / 'step0.1-routed.json'
+        completed = read(receipt) if receipt.exists() else {}
+        if completed.get('key') == review['key'] and set(completed['apis']) == affected:
+            return  # A handoff retry must not rewind APIs which have since advanced.
+        results, adapt = read(results_path), read(adapt_path)
+        rows = [row for row in results['results'] if row['api'] in affected]
+        if len(rows) != len(affected) or {row['api'] for row in rows} != affected:
+            raise ValueError('Missing or duplicate API in canonical batch results')
+        status_map = adapt['api-status']
+        previous = folder / 'before-step0.1.json'
+        if not previous.exists():
+            write(previous, json.dumps(rows, indent=2, ensure_ascii=False))
+        for row in rows:
+            note = 'GPU/NPU 核对 ' + review['key'] + '：' + '；'.join(problems[row['api']])
+            old_notes = row.get('notes') or ''
+            if note not in old_notes:
+                row['notes'] = (old_notes + '\n' + note).strip()
+            row.update(next_step='step0.1', status='补充testcase')
+            status_map[row.get('database_api') or row['api']] = '补充testcase'
+        write(results_path, json.dumps(results, indent=2, ensure_ascii=False))
+        write(adapt_path, json.dumps(adapt, indent=2, ensure_ascii=False))
+        persisted = [row for row in read(results_path)['results'] if row['api'] in affected]
+        statuses = read(adapt_path)['api-status']
+        if ({row['api'] for row in persisted} != affected or
+                any(row['next_step'] != 'step0.1' or row['status'] != '补充testcase' or
+                    statuses.get(row.get('database_api') or row['api']) != '补充testcase' for row in persisted)):
+            raise ValueError('Step 0.1 routing readback failed')
+        write(receipt, json.dumps(dict(key=review['key'], apis=sorted(affected))))
+
+
 def process(folder, root, fd):
     job = read(folder / 'request.json')
     base = Path(job['path']).parent
@@ -154,21 +195,24 @@ gpu 和 npu 分别写 observation（实际执行和验证的行为）与 evidenc
     latest = api()
     if latest['state'] != 'open':
         return 'superseded'
-    if (head != job['head'] or latest['head']['sha'] != head) and decision == 'match':
+    if head != job['head'] or latest['head']['sha'] != head:
         decision = 'needs_evidence'
     if read(base / 'evidence/report.json') != report:
         raise ValueError('Evidence changed during review')
     review.update(decision=decision, key=key, source_commit=manifest['source_commit'], head=head)
     write(folder / 'review.json', json.dumps(review, indent=2, ensure_ascii=False))
-    handoff = (f'按 AI_LOOP Step 5 的原计划项 agentname 交给原开发任务，核实最新 head，修用例或适配代码，'
-               f'复测 NPU 并请求对应版本 GPU。已有同一请求先接续。缺证据时指明缺项和补证责任。'
-               f'把实际交接原子合并进 {batch}/review-handling.json 的 gpu_returns["{key}"]，记录 '
-               'status（awaiting_retest 或 awaiting_evidence）、agentname、reason、source_commit、'
-               'next_evidence（可追踪的复测请求 ID 或具体待补材料）。已有交接先核实后续办。'
-               '等待设备时结束本次会话释放锁。')
-    if decision != 'match':
-        expected_status = 'awaiting_retest' if decision == 'repair' else 'awaiting_evidence'
-        handoff += f'本次记录状态 {expected_status}，source_commit 填本批 {manifest["source_commit"]}。'
+    if decision == 'repair':
+        route_testcase_repair(batch, folder, review)
+    status = 'awaiting_step0.1' if decision == 'repair' else 'awaiting_evidence'
+    handoff = (f'按 AI_LOOP Step 5 找到原计划项的 agentname，把本次判定和证据交回原开发任务。'
+               f'将交接合并进 {batch}/review-handling.json 的 gpu_returns["{key}"]，记录 '
+               f'status={status}、agentname、reason、source_commit={manifest["source_commit"]}、next_evidence。'
+               '已登记的交接按相同标识去重。')
+    if decision == 'repair':
+        handoff += ('已将确认不一致的 API 设为 step0.1。next_evidence 指向原批次结果和 review.json，'
+                    '本轮只登记交接，由后续 Step 0.1 修用例。保留程序刚写入的路由和已归档的证据。')
+    elif decision == 'needs_evidence':
+        handoff += '写明待核实版本、缺失材料和补证责任。保留现有步骤。'
     action = handoff if decision != 'match' else (
         f'按 Step 4.2 合并本批 {batch}/api-loop/result.json 的真实 cuda 结果。保留其他设备和人工修改的正文。'
         'cuda 记录包含 run_id 和 run_attempt。失败、部分与阻塞如实标注。原 PR 正文保留一行六列 GPU 验证表，详细证据及链接放评论，'
@@ -177,7 +221,6 @@ gpu 和 npu 分别写 observation（实际执行和验证的行为）与 evidenc
     claude(scope + f' 当前已独占工作区。读取 {folder}/review.json，处理结论 {decision}。' + action)
     if decision != 'match':
         entry = read(batch / 'review-handling.json')['gpu_returns'][key]
-        status = 'awaiting_retest' if decision == 'repair' else 'awaiting_evidence'
         if (entry['status'] != status or entry.get('source_commit') != manifest['source_commit'] or
                 not all(entry.get(k) for k in ('agentname', 'reason', 'next_evidence'))):
             raise ValueError('Missing Step 5 handoff receipt')

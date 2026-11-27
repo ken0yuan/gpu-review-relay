@@ -29,7 +29,7 @@ with zipfile.ZipFile(tmp) as z:
 Path(tmp).unlink();result=True""")
  finally:c.close()
  ticket_update(e,dict(status='result_received',run_id=e['run'],run_attempt=report['run_attempt'],execution=report['execution'],report=e['path'].rsplit('/',1)[0]+'/evidence/report.json'))
-TERMINAL = {'published', 'superseded', 'needs_attention', 'awaiting_retest', 'awaiting_evidence'}
+TERMINAL = {'published', 'superseded', 'needs_attention', 'awaiting_retest', 'awaiting_step0.1', 'awaiting_evidence'}
 
 
 def backfill(e):

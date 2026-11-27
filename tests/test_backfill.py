@@ -50,6 +50,10 @@ class ReturnTest(unittest.TestCase):
         (self.root / 'docs').mkdir()
         (self.root / 'docs/start-ai-loop.md').write_text('## 终端运行\n```bash\nclaude --add-dir '
             + str(self.root.parent) + ' --permission-mode acceptEdits\n```\n')
+        put(self.batch/'api-loop/result.json', dict(results=[
+            dict(api='scale', database_api='canonical.scale', status='支持', next_step='step4'),
+            dict(api='other', status='支持', next_step='step4')]))
+        put(self.batch/'adapt-information.json', {'api-status': {'canonical.scale':'支持', 'other':'支持'}})
         self.lockpath = self.root / 'data/.pr-review-cycle.lock'
 
     def test_real_workspace_lock_and_duplicate(self):
@@ -105,7 +109,7 @@ class ReturnTest(unittest.TestCase):
                     device_validation=dict(cuda=dict(run_id=15,run_attempt=1)))]))
             else:
                 put(self.batch/'review-handling.json',dict(gpu_returns={f'15/1/{self.digest}':dict(
-                    status='awaiting_retest' if decision == 'repair' else 'awaiting_evidence',
+                    status='awaiting_step0.1' if decision == 'repair' else 'awaiting_evidence',
                     source_commit='source', agentname='original',reason='see review',next_evidence='req2')}))
                 scope['head']['sha']='repair-commit'
             return json.dumps(dict(result='done')).encode()
@@ -120,8 +124,18 @@ class ReturnTest(unittest.TestCase):
         case['gpu']['observation'] = 'Discard first result and assert the warmed-up result'
         case['npu']['observation'] = 'Assert the first result before warmup'
         case.update(execution_logic='mismatch', reason='GPU can miss a wrong initial result.')
-        self.assertEqual(self.exercise(review), 'awaiting_retest')
+        self.assertEqual(self.exercise(review), 'awaiting_step0.1')
         self.assertFalse((self.folder/'readback.json').exists())
+        affected, other = backfill.read(self.batch/'api-loop/result.json')['results']
+        self.assertEqual((affected['next_step'], other['next_step']), ('step0.1', 'step4'))
+        self.assertIn('GPU can miss a wrong initial result.', affected['notes'])
+        affected['next_step'] = 'step1'
+        put(self.batch/'api-loop/result.json', dict(results=[affected, other]))
+        backfill.route_testcase_repair(self.batch, self.folder, backfill.read(self.folder/'review.json'))
+        self.assertEqual(backfill.read(self.batch/'api-loop/result.json')['results'][0]['next_step'], 'step1')
+        self.assertEqual(backfill.read(self.batch/'adapt-information.json')['api-status'],
+                         {'canonical.scale':'补充testcase', 'other':'支持'})
+        self.assertEqual(backfill.read(self.folder/'before-step0.1.json')[0]['next_step'], 'step4')
 
     def test_different_sync_same_behavior(self):
         self.assertEqual(self.exercise(comparison()), 'published')
@@ -132,7 +146,7 @@ class ReturnTest(unittest.TestCase):
         case['gpu']['observation'] = 'Scale once, then check shape only'
         case['npu']['observation'] = 'Scale once, then check the numerical result'
         case.update(functionality='mismatch', reason='A wrong value with the right shape passes GPU.')
-        self.assertEqual(self.exercise(review), 'awaiting_retest')
+        self.assertEqual(self.exercise(review), 'awaiting_step0.1')
 
     def test_incomplete_evidence(self):
         review = comparison()
@@ -145,6 +159,12 @@ class ReturnTest(unittest.TestCase):
         review['cases'][0].update(execution_logic='insufficient',
                                   reason='The tested contract matches, but backend selection was not recorded.')
         self.assertEqual(self.exercise(review), 'awaiting_evidence')
+
+    def test_previous_revision_mismatch_does_not_rewind_current_batch(self):
+        review = comparison()
+        review['cases'][0]['functionality'] = 'mismatch'
+        self.assertEqual(self.exercise(review, initial_head='new'), 'awaiting_evidence')
+        self.assertEqual(backfill.read(self.batch/'api-loop/result.json')['results'][0]['next_step'], 'step4')
 
     def test_unrelated_head_change(self):
         self.assertEqual(self.exercise(comparison(),initial_head='someone-else'),'awaiting_evidence')

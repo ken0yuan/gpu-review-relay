@@ -21,11 +21,11 @@ class PollTest(unittest.TestCase):
             job = dict(pr='42', head='source', name='case', digest='a'*64, path='/batch/request',
                        status='result_received', run=19, run_attempt=1)
             with (patch.object(relay, 'w', root), patch.object(relay, 'discover', return_value=[job]),
-                  patch.object(relay, 'backfill', side_effect=['queued', 'active', 'awaiting_retest',
+                  patch.object(relay, 'backfill', side_effect=['queued', 'active', 'awaiting_step0.1',
                                                             'awaiting_evidence']) as worker,
                   patch.object(relay, 'submit', side_effect=AssertionError('dispatched GPU')),
                   patch.object(relay.gpu, 'fetch', side_effect=AssertionError('fetched existing report'))):
-                for expected in ('queued', 'publishing', 'awaiting_retest', 'awaiting_retest'):
+                for expected in ('queued', 'publishing', 'awaiting_step0.1', 'awaiting_step0.1'):
                     relay.cycle()
                     saved=json.loads(next((root/'queue').glob('*.json')).read_bytes())
                     self.assertEqual(saved['phase'],expected)
