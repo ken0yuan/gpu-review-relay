@@ -79,20 +79,17 @@ def review_decision(review, apis):
         raise ValueError('Review must account for every manifest API')
     verdicts = set()
     for row in rows:
-        verdict = row['verdict']
-        if not row['case'] or not row['reason'] or verdict not in ('match', 'mismatch', 'insufficient'):
+        judgments = (row['functionality'], row['execution_logic'])
+        if not row['case'] or not row['reason'] or any(
+            judgment not in ('match', 'mismatch', 'insufficient') for judgment in judgments
+        ):
             raise ValueError('Incomplete case review')
-        if verdict != 'insufficient':
+        if any(judgment != 'insufficient' for judgment in judgments):
             for device in ('gpu', 'npu'):
                 side = row[device]
-                if not all(side.get(k) for k in ('evidence', 'inputs', 'initial_state', 'calls', 'assertion')):
-                    raise ValueError('Missing device evidence or comparison fields')
-                if not isinstance(side['calls'], list) or type(side.get('asserted_call')) is not int or not 1 <= side['asserted_call'] <= len(side['calls']):
-                    raise ValueError('Invalid ordinal for asserted operation')
-            for field in ('inputs', 'initial_state', 'calls', 'asserted_call', 'assertion'):
-                if row['gpu'][field] != row['npu'][field]:
-                    verdict = 'mismatch'
-        verdicts.add(verdict)
+                if not side.get('evidence') or not side.get('observation'):
+                    raise ValueError('Missing device evidence or observation')
+        verdicts.update(judgments)
     if 'mismatch' in verdicts:
         return 'repair'
     return 'needs_evidence' if 'insufficient' in verdicts else 'match'
@@ -141,12 +138,15 @@ def process(folder, root, fd):
              f'{manifest["source_commit"]}，GPU run {run} attempt {attempt}。manifest 和 GPU 证据目录 {base}。'
              f'从 {batch}/api-loop/result.json 对应 API 的 device_validation.npu 找原 NPU 报告和快照。')
     prompt = scope + """
-按 api-adaptation Step 1 逐 API、逐用例读取两端原始证据、对应源码及设备分支。定位实际输入、初始状态、调用次序、
-同步点、断言使用的是第几次调用的返回值或状态，以及被验证的结果。两端都 pass 不能替代这项核对。
-只输出 JSON 对象，cases 数组覆盖 manifest 全部 API 及其所有场景。每项含 api、case、reason、verdict
-（match/mismatch/insufficient）。有证据时 gpu、npu 各含 evidence（文件和行号或日志位置）、inputs、initial_state、
-calls（按次序的操作数组）、asserted_call（从 1 起，指向被断言的操作）、assertion（断言的行为和值）。
-对等设备操作使用同样的规范写法，记录影响结果的区别。证据缺失、跳过、未实际执行记 insufficient 并列缺项。
+按 api-adaptation Step 1，对 manifest 每个 API 的每个场景，读取 GPU 和 NPU 各自实际运行的用例版本、设备分支和原始报告。
+先分别说明两端实际测了什么、执行了什么、检查了什么结果。然后独立回答：
+1. 两端验证的功能是否一致？结合 API 契约，比较场景、预期行为，以及断言实际上能够证明什么。区分返回值、状态变化、副作用和异常。
+2. 两端的执行逻辑是否等价？追踪相关输入、前置状态、实际分支、数据流以及被检查的结果。说明差异是否会使其中一端漏掉另一端能发现的错误。
+允许等价的设备实现、同步方式和辅助步骤。调用次数或顺序只有在改变上述行为或验证范围时才构成偏差。两端都通过也要查证。
+输出 JSON 对象，cases 数组每项含 api、case、gpu、npu、functionality、execution_logic、reason。
+gpu 和 npu 分别写 observation（实际执行和验证的行为）与 evidence（对应源码位置和本轮运行证据）。
+两个判断各填 match、mismatch 或 insufficient。在 reason 中解释两个判断及关键依据。缺少快照、运行证据或场景未执行时，
+将无法判断的项记为 insufficient，指出缺什么；有运行失败时区分用例逻辑差异与同一测试发现的实现行为差异。
 """
     review = json.loads(claude(prompt, review=True).strip().removeprefix('```json').removesuffix('```').strip())
     decision = review_decision(review, apis)

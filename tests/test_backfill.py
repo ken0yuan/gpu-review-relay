@@ -1,5 +1,4 @@
 """Linux worker and workspace-lock regressions. All external services are fakes."""
-import copy
 import hashlib
 import json
 import os
@@ -22,10 +21,13 @@ def put(path, value):
 
 
 def comparison():
-    side = dict(evidence='source:12 and test log', inputs='tensor([1,2])', initial_state='scale 8',
-                calls=['scale'], asserted_call=1, assertion='[8,16]')
-    return dict(cases=[dict(api='scale', case='scale CPU tensor', reason='device paths compared',
-                            verdict='match', gpu=copy.deepcopy(side), npu=copy.deepcopy(side))])
+    return dict(cases=[dict(
+        api='scale', case='scale CPU tensor', functionality='match', execution_logic='match',
+        gpu=dict(evidence='gpu.py:12 and GPU log', observation='Synchronize stream, check scaled tensor'),
+        npu=dict(evidence='npu.py:25 and NPU log', observation='Check scaled tensor after a blocking call'),
+        reason='Both paths check the same values on the same input after the operation completes.')])
+
+
 
 
 class ReturnTest(unittest.TestCase):
@@ -112,19 +114,37 @@ class ReturnTest(unittest.TestCase):
         self.assertEqual(len(actions),1)
         return status
 
-    def test_second_scale_is_not_first(self):
-        review=comparison()
-        review['cases'][0]['gpu'].update(calls=['scale','scale'],asserted_call=2)
-        self.assertEqual(self.exercise(review),'awaiting_retest')
+    def test_warmup_hides_first_result(self):
+        review = comparison()
+        case = review['cases'][0]
+        case['gpu']['observation'] = 'Discard first result and assert the warmed-up result'
+        case['npu']['observation'] = 'Assert the first result before warmup'
+        case.update(execution_logic='mismatch', reason='GPU can miss a wrong initial result.')
+        self.assertEqual(self.exercise(review), 'awaiting_retest')
         self.assertFalse((self.folder/'readback.json').exists())
 
-    def test_match_and_readback(self):
-        self.assertEqual(self.exercise(comparison()),'published')
+    def test_different_sync_same_behavior(self):
+        self.assertEqual(self.exercise(comparison()), 'published')
+
+    def test_same_calls_different_functional_coverage(self):
+        review = comparison()
+        case = review['cases'][0]
+        case['gpu']['observation'] = 'Scale once, then check shape only'
+        case['npu']['observation'] = 'Scale once, then check the numerical result'
+        case.update(functionality='mismatch', reason='A wrong value with the right shape passes GPU.')
+        self.assertEqual(self.exercise(review), 'awaiting_retest')
 
     def test_incomplete_evidence(self):
-        review=comparison()
-        review['cases'][0].update(verdict='insufficient',reason='NPU trace absent',npu={})
-        self.assertEqual(self.exercise(review),'awaiting_evidence')
+        review = comparison()
+        review['cases'][0].update(functionality='insufficient', execution_logic='insufficient',
+                                  reason='NPU trace absent', npu={})
+        self.assertEqual(self.exercise(review), 'awaiting_evidence')
+
+    def test_unknown_path_with_known_contract_needs_evidence(self):
+        review = comparison()
+        review['cases'][0].update(execution_logic='insufficient',
+                                  reason='The tested contract matches, but backend selection was not recorded.')
+        self.assertEqual(self.exercise(review), 'awaiting_evidence')
 
     def test_unrelated_head_change(self):
         self.assertEqual(self.exercise(comparison(),initial_head='someone-else'),'awaiting_evidence')
