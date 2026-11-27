@@ -1,10 +1,13 @@
-from connection import w,call
-from pathlib import Path
-import json
-for f in sorted((w/'queue').glob('*.json')):
- e=json.loads(f.read_bytes())['job']
- if e['pr'] not in ('49930','50072'):continue
- print(call('e='+repr(e)+'\n'+"""import re
+"""Read the historical PR diagnostic from the configured AI_LOOP tree."""
+from connection import Connection, parser
+from jobs import discover
+
+
+if __name__ == '__main__':
+    with Connection(parser(__doc__).parse_args()).session() as conn:
+        for e in discover(conn):
+            if e.get('pr') not in ('49930','50072'):continue
+            print(conn.call('e='+repr(e)+'\n'+"""import re
 d=Path(e['path']).parent
 j=d/('gpu-pr-backfill-'+str(e['run']))
 p=json.loads(subprocess.check_output(['gitcode','api','repos/Ascend/pytorch/pulls/'+e['pr']]))

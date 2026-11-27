@@ -1,116 +1,147 @@
-"""One workstation polling pass. Task Scheduler repeats it in the signed-in user session."""
-import io,msvcrt,subprocess,time,zipfile,logging,logging.handlers
-from jobs import ALIAS,NativeClient,SourceShell,call,remote,discover,submit,ticket_update,gpu,read,save,now,w,Path,json,hashlib
-handler=logging.handlers.RotatingFileHandler(w/'relay.log',maxBytes=2000000,backupCount=3,encoding='utf8')
-logging.basicConfig(level=logging.INFO,handlers=[handler],format='%(asctime)s %(levelname)s %(message)s')
-def archive(e,out,report):
- payload=io.BytesIO()
- with zipfile.ZipFile(payload,'w',zipfile.ZIP_DEFLATED) as z:
-  for p in [out/'submission.json',out/'run.json',*(out/'evidence').rglob('*')]:
-   if p.is_file() and not any(x.startswith('download-') and x!='download-error.log' for x in p.relative_to(out).parts):
-    z.write(p,p.relative_to(out).as_posix())
- data=payload.getvalue();c=NativeClient(ALIAS)
- try:
-  s=SourceShell(c,'python3 -B')
-  temp=remote(s,"result=tempfile.NamedTemporaryFile(prefix='gpu-review-return-',delete=False).name")
-  s.upload(temp,data)
-  remote(s,'path,tmp,digest,rid='+repr((e['path'],temp,hashlib.sha256(data).hexdigest(),e['run']))+'\n'+"""import hashlib,zipfile
-p=Path(path);base=p.parent
-assert hashlib.sha256(Path(tmp).read_bytes()).hexdigest()==digest
-with zipfile.ZipFile(tmp) as z:
- report=json.loads(z.read('evidence/report.json'))
- assert str(report['run_id'])==str(rid) and report['manifest_sha256']==hashlib.sha256((base/'manifest.json').read_bytes()).hexdigest()
- for name in z.namelist():
-  dest=(base/name).resolve();assert dest.is_relative_to(base) and (name in ('run.json','submission.json') or name.startswith('evidence/'))
-  dest.parent.mkdir(parents=True,exist_ok=True)
-  raw=z.read(name)
-  with tempfile.NamedTemporaryFile(dir=dest.parent,delete=False) as f:f.write(raw);stage=f.name
-  os.replace(stage,dest)
-Path(tmp).unlink();result=True""")
- finally:c.close()
- ticket_update(e,dict(status='result_received',run_id=e['run'],run_attempt=report['run_attempt'],execution=report['execution'],report=e['path'].rsplit('/',1)[0]+'/evidence/report.json'))
+"""Poll AI_LOOP GPU review requests once from a Windows workstation."""
+import hashlib
+import io
+import logging
+import logging.handlers
+import zipfile
+
+from connection import Connection, parser, w
+from jobs import discover, now, read, retry_reads, save, submit, ticket_update
+
+
 TERMINAL = {'published', 'superseded', 'needs_attention', 'awaiting_retest', 'awaiting_step0.1', 'awaiting_evidence'}
 
 
-def backfill(e):
-    source = (w / 'backfill.py').read_bytes()
-    worker_name = 'worker-' + hashlib.sha256(source).hexdigest() + '.py'
-    client = NativeClient(ALIAS)
+def archive(conn, job, out):
+    payload = io.BytesIO()
+    with zipfile.ZipFile(payload, 'w', zipfile.ZIP_DEFLATED) as archive_file:
+        for path in [out/'submission.json', out/'run.json', *(out/'evidence').rglob('*')]:
+            name = path.relative_to(out)
+            if path.is_file() and not any(p.startswith('download-') and p != 'download-error.log' for p in name.parts):
+                archive_file.write(path, name.as_posix())
+    data = payload.getvalue()
+    temp = conn.call("result=temp_path(prefix='gpu-review-return-')")
     try:
-        shell = SourceShell(client, 'python3 -B')
-        setup = ('e=' + repr(e) + '\n' +
-                 'base=Path(e["path"]).parent\n' +
-                 'j=base/("gpu-pr-backfill-"+str(e["run"]))\n' +
-                 'j.mkdir(exist_ok=True)\nworker=j/' + repr(worker_name) + '\n')
-        stage = remote(shell, setup + "result=None if worker.exists() else tempfile.NamedTemporaryFile(dir=j,delete=False).name")
-        if stage:
-            shell.upload(stage, source)
-            remote(shell, setup + 'import hashlib\np=Path(' + repr(stage) + ')\n' +
-                   'assert hashlib.sha256(p.read_bytes()).hexdigest()==' + repr(hashlib.sha256(source).hexdigest()) +
-                   '\nos.replace(p,worker);result=True')
-        return remote(shell, setup + 'import runpy\nresult=runpy.run_path(str(worker))["launch"](worker,e,r)')
+        conn.shell.upload(temp, data)
+        conn.call(f'receive({job!r},{temp!r},{hashlib.sha256(data).hexdigest()!r});result=True')
     finally:
-        client.close()
+        conn.call(f'Path({temp!r}).unlink(missing_ok=True);result=True')
 
 
-def process(e,statefile):
- state=read(statefile)
- if state.get('phase') in TERMINAL:return
- if e['status']=='result_received' and not e.get('run'):
-  raise ValueError('Received ticket is missing its original run ID')
- if not e.get('run'):
-  submitted=submit(e);e['run']=submitted['run_id'];e['runner_head']=submitted['head_sha']
-  ticket_update(e,dict(status='running',run_id=e['run'],head_sha=e['runner_head']))
-  state.update(job=e,phase='running');save(statefile,state)
- if state.get('phase')=='new' and e.get('run'):
-  state.update(job=e,phase='running');save(statefile,state)
- out=w/'runs'/e['name']
- if e['status'] != 'result_received' and state.get('phase') not in ('returned','publishing','queued'):
-  if not (out/'submission.json').exists():submit(e)
-  report=gpu.fetch(out,0)
-  if report is None:return
-  artifact=out/'evidence'/('artifacts-'+str(report['run_attempt']))
-  if not artifact.exists() and (out/'evidence/download-error.log').exists():
-   attempts=state.get('download_attempts',0)+1;state['download_attempts']=attempts;save(statefile,state)
-   if attempts<4:raise RuntimeError('GPU artifact download pending retry')
-  archive(e,out,report);e['run_attempt']=report['run_attempt'];state.update(phase='returned',execution=report['execution']);save(statefile,state)
-  logging.info('PR %s returned run %s %s',e['pr'],e['run'],report['execution'])
- result=backfill(e)
- state.update(job=e,phase='publishing' if result=='active' else result);save(statefile,state)
- if result!='active':logging.info('PR %s run %s %s',e['pr'],e['run'],result)
-def cycle():
- queue=w/'queue';queue.mkdir(exist_ok=True)
- with (w/'poll.lock').open('a+b') as lock:
-  if not lock.tell():lock.write(b'0');lock.flush()
-  lock.seek(0)
-  try:msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
-  except OSError:return
-  discovery=discover()
-  all_jobs=[e for e in discovery if 'rejected' not in e]
-  unavailable={e['rejected'] for e in discovery if e.get('unavailable')}
-  for item in discovery:
-   if 'rejected' in item:logging.warning('Skipped %s: %s',item['rejected'],item['reason'])
-  for e in all_jobs:
-   f=queue/(e['name']+'-'+e['digest'][:12]+'.json')
-   if not f.exists():
-    save(f,dict(job=e,phase='new'));logging.info('PR %s accepted %s',e['pr'],e['head'])
-  current={v['path']:v for v in all_jobs}
-  for f in sorted(queue.glob('*.json')):
-   st=read(f);e=st['job']
-   fresh=current.get(e['path'])
-   if st['phase'] in TERMINAL:
-    if not fresh or fresh['status']!='result_received' or not fresh.get('run_attempt'):continue
-    if (str(fresh['run']),fresh['run_attempt']) == (str(e.get('run')),e.get('run_attempt') or 1):continue
-    st.update(job=fresh,phase='returned');save(f,st);e=fresh
-   try:
-    if e['pr'] in unavailable:continue
-    if not e.get('run') and e['path'] not in current:
-     save(f,dict(st,phase='superseded'));continue
-    process(current.get(e['path'],e),f)
-   except Exception as err:
-    st=read(f);st.update(last_error=str(err)[:600],last_error_at=now());save(f,st)
-    logging.exception('PR %s run %s',e['pr'],e.get('run'))
-if __name__=='__main__':
- try:cycle()
- except Exception:logging.exception('Poll failed');raise
+def backfill(conn, job):
+    source = (w / 'backfill.py').read_bytes()
+    digest = hashlib.sha256(source).hexdigest()
+    setup = (f'e={job!r}\nbase=job_base(e)\nj=regular(base,"gpu-pr-backfill-"+str(e["run"]))\n'
+             f'j.mkdir(exist_ok=True)\nworker=regular(j,"worker-{digest}.py")\n')
+    stage = conn.call(setup + 'result=None if worker.exists() else temp_path(dir=j)')
+    if stage:
+        try:
+            conn.shell.upload(stage, source)
+            conn.call(setup + f'p=Path({stage!r})\nrequire(hashlib.sha256(p.read_bytes()).hexdigest()=={digest!r},'
+                      '"Worker upload checksum mismatch")\nos.replace(p,worker);result=True')
+        finally:
+            conn.call(f'Path({stage!r}).unlink(missing_ok=True);result=True')
+    return conn.call(setup + 'import runpy\nresult=runpy.run_path(str(worker))["launch"](worker,e,r)')
 
+
+def process(conn, job, statefile, runs):
+    state = read(statefile)
+    if job['status'] != 'result_received':
+        submission = submit(conn, job, runs)
+        run, head = submission['run_id'], submission['head_sha']
+        if not job.get('run') or not job.get('runner_head') or job['status'] != 'running':
+            ticket_update(conn, job, dict(status='running', run_id=run, head_sha=head))
+        job.update(run=run, runner_head=head, status='running')
+        state.update(job=job, phase='running')
+        save(statefile, state)
+        out = runs / job['name']
+        report = conn.gpu.fetch(out, 0)
+        if report is None:
+            return
+        artifact = out/'evidence'/('artifacts-'+str(report['run_attempt']))
+        if not artifact.exists() and (out/'evidence/download-error.log').exists():
+            attempts = state.get('download_attempts', 0) + 1
+            state['download_attempts'] = attempts
+            save(statefile, state)
+            if attempts < 4:
+                raise RuntimeError('GPU artifact download pending retry')
+        archive(conn, job, out)
+        job.update(status='result_received', run_attempt=report['run_attempt'])
+        state.update(phase='returned', execution=report['execution'], job=job)
+        save(statefile, state)
+        logging.info('PR %s returned run %s %s',job['pr'],run,report['execution'])
+    if not job.get('run'):
+        raise ValueError('Received ticket is missing its original run ID')
+    result = backfill(conn, job)
+    state.update(job=job, phase='publishing' if result=='active' else result)
+    state.pop('last_error', None)
+    state.pop('last_error_at', None)
+    save(statefile, state)
+    if result != 'active':
+        logging.info('PR %s run %s %s', job['pr'], job['run'], result)
+
+
+def poll(conn, workspace):
+    queue = workspace / 'queue'
+    queue.mkdir(exist_ok=True)
+    # Only jobs validated in the current server's tracking tree may touch it.
+    # The server's worker receipt handles deduplication even with an empty queue.
+    pending = []
+    for path in queue.glob('*.json'):
+        state = read(path)
+        job = state['job']
+        if state.get('host', conn.host) == conn.host and state['phase'] not in TERMINAL and job.get('run'):
+            pending.append((job['pr'], job['name'], job['digest']))
+    for job in discover(conn, pending):
+        if 'rejected' in job:
+            logging.warning('Skipped %s: %s', job['rejected'], job['reason'])
+            continue
+        f = queue / (job['name']+'-'+job['digest'][:12]+'.json')
+        try:
+            previous = read(f) if f.exists() else {}
+            old = previous.get('job', {})
+            if previous.get('host') != conn.host or old.get('path') != job['path']:
+                previous = {}
+            if previous.get('phase') in TERMINAL and job['status'] == 'result_received' and (
+                    str(old.get('run')), old.get('run_attempt') or 1) == (str(job['run']), job.get('run_attempt') or 1):
+                continue
+            if not previous:
+                save(f, dict(host=conn.host, job=job, phase='new'))
+            process(conn, job, f, workspace/'runs')
+        except Exception as error:
+            state = read(f) if f.exists() else dict(host=conn.host, job=job, phase='new')
+            state.update(last_error=str(error)[:600], last_error_at=now())
+            save(f, state)
+            logging.exception('PR %s run %s', job['pr'], job.get('run'))
+
+
+def cycle(conn, workspace):
+    import msvcrt
+    with (workspace/'poll.lock').open('a+b') as lock:
+        if not lock.tell():
+            lock.write(b'0')
+            lock.flush()
+        lock.seek(0)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return
+        with conn.session():
+            poll(conn, workspace)
+
+
+def main():
+    args = parser(__doc__).parse_args()
+    conn = Connection(args)
+    conn.gpu.api = retry_reads(conn.gpu.api)
+    handler = logging.handlers.RotatingFileHandler(w/'relay.log', maxBytes=2000000, backupCount=3, encoding='utf8')
+    logging.basicConfig(level=logging.INFO, handlers=[handler], format='%(asctime)s %(levelname)s %(message)s')
+    try:
+        cycle(conn, w)
+    except Exception:
+        logging.exception('Poll failed')
+        raise
+
+
+if __name__ == '__main__':
+    main()

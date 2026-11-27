@@ -1,31 +1,78 @@
-from pathlib import Path
-import base64, json, sys, zlib
-w=Path(__file__).resolve().parent
-sys.path.insert(0, str(w / 'api-adaptation' / 'scripts'))
-from step1_wsl_bridge import NativeClient, SourceShell
+"""SSH transport for one workstation poll. Skill roots are supplied by the caller."""
+import argparse
+import base64
+from contextlib import contextmanager
+from pathlib import Path, PurePosixPath
+import sys
+import zlib
 
-pre="""import base64,json,os,subprocess,tempfile
-from pathlib import Path
-r=Path('/home/workspace-ycy/SKILLS/AI_LOOP')
-def git(*args,env=None,data=None):
- return subprocess.check_output(['git',*args],cwd=r,env=env,input=data)
-def val(*args):return git(*args).decode().strip()
-"""
-def remote(s,code):
-    b=base64.b64encode(zlib.compress((pre+code).encode())).decode()
-    return s.call("import base64,zlib\nexec(zlib.decompress(base64.b64decode("+repr(b)+")))",timeout=100)
+import password_auth
 
-ALIAS='y00981897-npu-support-test'
-def call(code):
- c=NativeClient(ALIAS)
- try:return remote(SourceShell(c,'python3 -B'),code)
- finally:c.close()
-if __name__=='__main__':
- print(json.dumps(call("""out=[]
-for row in json.loads((r/'data/pr-tracking.json').read_bytes()):
- n=row['pr_url'].split('/')[-1]
- if n not in ('49930','50072'):continue
- pr=json.loads(subprocess.check_output(['gitcode','api','repos/Ascend/pytorch/pulls/'+n]))
- for p in sorted((r/row['run_data']/'api-loop/reports').glob('pr'+n+'-review-gpu-*/step1-request.json')):
-  t=json.loads(p.read_bytes());m=json.loads((p.parent/'manifest.json').read_bytes());out.append([n,pr['state'],pr['head']['sha'],p.parent.name,t['status'],t.get('run_id'),t['source'],t['branch'],m.get('source_commit'),m.get('source_root'),len(m['files']),m['results'][0]['test_files'][:1]])
-result=out"""),indent=1))
+w = Path(__file__).resolve().parent
+
+
+def parser(description):
+    cli = argparse.ArgumentParser(description=description)
+    cli.add_argument('--ssh-host', required=True, help='OpenSSH host alias or user@host')
+    cli.add_argument('--remote-skill-root', required=True, help='Absolute Linux parent of AI_LOOP and api-adaptation')
+    cli.add_argument('--local-skill-root', type=Path, default=w, help='Windows parent of api-adaptation (default: relay directory)')
+    auth = cli.add_mutually_exclusive_group()
+    auth.add_argument('--password', nargs='?', const=password_auth.PROMPT, metavar='VALUE',
+                      help='SSH password; omit VALUE to enter it privately in the terminal')
+    auth.add_argument('--password-env', metavar='NAME', help='Read the SSH password from this environment variable')
+    return cli
+
+
+class Connection:
+    def __init__(self, args):
+        self.host = args.ssh_host
+        root = PurePosixPath(args.remote_skill_root)
+        if not self.host or self.host.startswith('-') or not root.is_absolute() or '..' in root.parts:
+            raise ValueError('Expected an SSH destination and an absolute remote skill root')
+        self.root = str(root)
+        self.password = args.password
+        self.password_env = args.password_env
+        scripts = args.local_skill_root.resolve() / 'api-adaptation/scripts'
+        for name in ('step1_wsl_gpu', 'step1_wsl_bridge'):
+            if not (scripts / (name + '.py')).is_file():
+                raise FileNotFoundError(scripts / (name + '.py'))
+        # Each CLI process uses one installation, including the helper modules it imports.
+        sys.path.insert(0, str(scripts))
+        import step1_wsl_gpu
+        import step1_wsl_bridge
+        if any(Path(mod.__file__).resolve().parent != scripts for mod in (step1_wsl_gpu, step1_wsl_bridge)):
+            raise RuntimeError('A different api-adaptation installation is already loaded in this process')
+        self.gpu = step1_wsl_gpu
+        self.bridge = step1_wsl_bridge
+
+    @contextmanager
+    def session(self):
+        if self.password is None and self.password_env is None:
+            client = self.bridge.NativeClient(self.host)
+        else:
+            client = password_auth.connect(self.host, self.password, self.password_env)
+        try:
+            self.shell = self.bridge.SourceShell(client, 'python3 -B')
+            helper = self.shell.call("import tempfile\nwith tempfile.NamedTemporaryFile(suffix='.py',delete=False) as f: result=f.name")
+            try:
+                self.shell.upload(helper, (w / 'server/relay_requests.py').read_bytes())
+                self.prefix = (f"import runpy\nfrom pathlib import Path\nr=(Path({self.root!r})/'AI_LOOP').resolve(strict=True)\n"
+                               f"globals().update(runpy.run_path({helper!r}, init_globals={{'r':r}}))\n")
+                yield self
+            finally:
+                self.shell.call(f'from pathlib import Path\nPath({helper!r}).unlink(missing_ok=True);result=True')
+        finally:
+            client.close()
+
+    def call(self, code):
+        encoded = base64.b64encode(zlib.compress((self.prefix + code).encode('utf8'))).decode('ascii')
+        command = f'import base64,zlib\nexec(zlib.decompress(base64.b64decode({encoded!r})))'
+        if len(command) <= 2000:
+            return self.shell.call(command, timeout=120)
+        # SourceShell wraps commands for an interactive terminal with a 4000-byte limit.
+        temp = self.shell.call("import tempfile\nwith tempfile.NamedTemporaryFile(delete=False) as f: result=f.name")
+        try:
+            self.shell.upload(temp, (self.prefix + code).encode('utf8'))
+            return self.shell.call(f'from pathlib import Path\nexec(Path({temp!r}).read_bytes())', timeout=120)
+        finally:
+            self.shell.call(f'from pathlib import Path\nPath({temp!r}).unlink(missing_ok=True);result=True')

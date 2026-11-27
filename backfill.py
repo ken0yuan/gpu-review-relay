@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -22,7 +23,35 @@ def write(path, text):
     os.replace(f.name, path)
 
 
+def job_root(job, root):
+    # Workers already queued before the upgrade received the AI_LOOP path as argv[2].
+    configured = Path(job.get('remote_skill_root', root.parent))
+    if not configured.is_absolute() or (configured / 'AI_LOOP').resolve(strict=True) != root.resolve(strict=True):
+        raise ValueError('Backfill and relay skill roots differ')
+    base = Path(job['path']).parent
+    parts = base.relative_to(root / 'data/run_data').parts
+    if len(parts) != 4 or parts[1:3] != ('api-loop', 'reports') or base.resolve() != base:
+        raise ValueError('Backfill request outside current batch')
+    return (configured / 'AI_LOOP').resolve(strict=True)
+
+
+def claude_options(root):
+    doc = (root / 'docs/start-ai-loop.md').read_text(encoding='utf8')
+    block = doc.split('## 终端运行', 1)[1].split(chr(96) * 3)[1].replace(chr(92) + '\n', ' ')
+    args = shlex.split(next(line.strip() for line in block.splitlines() if line.strip().startswith('claude ')))[1:]
+    if len(args) < 4 or args[0] != '--add-dir' or args[2:4] != ['--permission-mode', 'acceptEdits']:
+        raise ValueError('Unrecognized AI_LOOP invocation')
+    # The installed guide may still quote the previous root. Forward only the
+    # supported path-free tool list and construct the directory from the job.
+    tail = args[4:]
+    if tail and (len(tail) != 2 or tail[0] != '--allowedTools'
+                 or not re.fullmatch(r'[A-Za-z][A-Za-z0-9]*(?:,[A-Za-z][A-Za-z0-9]*)*', tail[1])):
+        raise ValueError('Unrecognized AI_LOOP terminal options: ' + repr(tail))
+    return ['--add-dir', str(root.parent), '--permission-mode', 'acceptEdits', *tail]
+
+
 def launch(worker, job, root):
+    root = job_root(job, root)
     base = Path(job['path']).parent
     report = read(base / 'evidence/report.json')
     attempt = report['run_attempt']
@@ -53,7 +82,7 @@ def launch(worker, job, root):
                 return phase
             if time.time() - status.stat().st_mtime < 900 * (1 + failures):
                 return 'queued'
-        request = dict(job, run_attempt=attempt)
+        request = dict(job, run_attempt=attempt, remote_skill_root=str(root.parent))
         write(folder / 'request.json', json.dumps(request, ensure_ascii=False))
         if not status.exists():
             write(status, 'queued')
@@ -138,6 +167,7 @@ def route_testcase_repair(batch, folder, review):
 
 def process(folder, root, fd):
     job = read(folder / 'request.json')
+    root = job_root(job, root)
     base = Path(job['path']).parent
     batch = base.parents[2]
     run, attempt, pr = str(job['run']), job['run_attempt'], job['pr']
@@ -158,16 +188,12 @@ def process(folder, root, fd):
     if before['state'] != 'open':
         return 'superseded'
     head = before['head']['sha']
-    doc = (root / 'docs/start-ai-loop.md').read_text()
-    block = doc.split('## 终端运行')[1].split(chr(96) * 3)[1].replace(chr(92) + '\n', ' ')
-    args = shlex.split(next(line for line in block.splitlines() if line.startswith('claude ')))[1:]
-    if args[:4] != ['--add-dir', str(root.parent), '--permission-mode', 'acceptEdits']:
-        raise ValueError('Unrecognized AI_LOOP invocation')
+    args = claude_options(root)
 
     def claude(prompt, review=False):
         options = ['--add-dir', str(root.parent), '--tools', 'Read,Glob,Grep'] if review else args
         with (folder / 'claude.log').open('a') as log:
-            output = subprocess.check_output(['/usr/bin/claude', '-p', *options, '--output-format',
+            output = subprocess.check_output(['claude', '-p', *options, '--output-format',
                                               'json', '--', prompt], cwd=root, stderr=log, pass_fds=(fd,))
             log.write(output.decode() + '\n')
         envelope = json.loads(output)

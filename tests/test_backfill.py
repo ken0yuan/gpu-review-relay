@@ -42,19 +42,30 @@ class ReturnTest(unittest.TestCase):
         manifest = self.base / 'manifest.json'
         put(manifest, dict(source_commit='source', results=[dict(api='scale')]))
         self.digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
-        self.job = dict(run=15, run_attempt=1, pr='123', path=str(self.base / 'step1-request.json'),
+        self.job = dict(run=15, run_attempt=1, pr='123', remote_skill_root=str(self.root.parent),
+                        path=str(self.base / 'step1-request.json'),
                         digest=self.digest, runner_head='runner', head='source')
         put(self.folder / 'request.json', self.job)
         put(self.base / 'evidence/report.json', dict(run_id=15, run_attempt=1, manifest_sha256=self.digest,
             head_sha='runner', device='cuda', url='https://example.invalid/run/15'))
         (self.root / 'docs').mkdir()
         (self.root / 'docs/start-ai-loop.md').write_text('## 终端运行\n```bash\nclaude --add-dir '
-            + str(self.root.parent) + ' --permission-mode acceptEdits\n```\n')
+            + '"/old server/skills" --permission-mode acceptEdits --allowedTools Read,Glob,Grep,Edit\n```\n')
         put(self.batch/'api-loop/result.json', dict(results=[
             dict(api='scale', database_api='canonical.scale', status='支持', next_step='step4'),
             dict(api='other', status='支持', next_step='step4')]))
         put(self.batch/'adapt-information.json', {'api-status': {'canonical.scale':'支持', 'other':'支持'}})
         self.lockpath = self.root / 'data/.pr-review-cycle.lock'
+
+    def test_stale_extra_launch_path_is_rejected(self):
+        doc = self.root / 'docs/start-ai-loop.md'
+        doc.write_text(doc.read_text().replace('--allowedTools', '--settings /old/settings.json --allowedTools'))
+        with self.assertRaisesRegex(ValueError, 'terminal options'):
+            backfill.claude_options(self.root)
+
+    def test_wrong_remote_root_is_rejected(self):
+        with self.assertRaises((ValueError, FileNotFoundError)):
+            backfill.job_root(dict(self.job, remote_skill_root='/unrelated/server/skills'), self.root)
 
     def test_real_workspace_lock_and_duplicate(self):
         worker = self.folder / 'worker-fake.py'
@@ -99,6 +110,10 @@ class ReturnTest(unittest.TestCase):
                 if '/comments' in args[-1]:
                     data = [dict(id=1,body='https://example.invalid/run/15')]
                 return json.dumps(data).encode()
+            self.assertEqual(args[0], 'claude')
+            self.assertEqual(kwargs['cwd'], self.root)
+            self.assertEqual(args[args.index('--add-dir') + 1], str(self.root.parent))
+            self.assertNotIn('/old server/skills', args)
             if '--tools' in args:
                 return json.dumps(dict(result=json.dumps(review))).encode()
             actions.append(args[-1])
