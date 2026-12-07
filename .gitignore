@@ -1,0 +1,7 @@
+/queue/
+/runs/
+/poll.lock
+/relay.log*
+__pycache__/
+*.py[cod]
+/relay.local.json
